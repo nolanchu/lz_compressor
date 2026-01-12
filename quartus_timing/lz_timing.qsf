@@ -1,0 +1,37 @@
+# Quartus Project Settings for LZ Compressor Timing Analysis
+
+# Device Settings - Agilex 7 (typical for CXL projects)
+# Change this to match your lab's actual device if different
+set_global_assignment -name FAMILY "Agilex 7"
+set_global_assignment -name DEVICE AGIB027R29A1E2VB 
+
+# Project Settings
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name TOP_LEVEL_ENTITY lz_e2e_top
+set_global_assignment -name VERILOG_INPUT_VERSION SYSTEMVERILOG_2012
+
+# Source Files (order matters - package first)
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_fifo.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_history.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_encoder.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_match_tracker.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_compressor.sv
+
+# Decompressor files (for end-to-end timing)
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_decomp_adapter.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../lz_decompressor_wrapper.sv
+set_global_assignment -name VERILOG_FILE ../LZDecompressor.v
+
+# E2E top-level module
+set_global_assignment -name SYSTEMVERILOG_FILE lz_e2e_top.sv
+
+# Timing Constraints
+set_global_assignment -name SDC_FILE lz_timing.sdc
+
+# Synthesis Settings
+set_global_assignment -name OPTIMIZATION_MODE "AGGRESSIVE PERFORMANCE"
+set_global_assignment -name ALLOW_REGISTER_RETIMING ON
+
+# Don't require pin assignments for timing-only analysis
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS_WEAK_PULLUP "AS INPUT TRI-STATED"
