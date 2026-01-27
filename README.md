@@ -56,15 +56,28 @@ cd chisel_decompressor
 
 ### Timing Analysis
 
-Quartus timing analysis for end-to-end design (compressor + decompressor):
+Quartus timing analysis supports both compressor-only and end-to-end modes:
 
 ```bash
 cd quartus_timing
-./run_timing.sh full      # Full synthesis and timing
-./run_timing.sh report    # View timing summary
+
+# Compressor only (faster, ~30-40 min for medium config)
+./run_timing.sh full --top=compressor
+
+# End-to-end pipeline (compressor + adapter + decompressor)
+./run_timing.sh full --top=e2e
+
+# Quick syntax check
+./run_timing.sh synth --top=compressor
+./run_timing.sh synth --top=e2e
+
+# View timing report
+./run_timing.sh report
 ```
 
-The Quartus project uses `lz_e2e_top` as the top-level module, which integrates compressor → adapter → decompressor.
+**Top-level options:**
+- `--top=compressor` - Analyzes `lz_compressor` module only
+- `--top=e2e` - Analyzes complete `lz_e2e_top` pipeline (compressor → adapter → decompressor) [default]
 
 ## Architecture
 
@@ -95,18 +108,6 @@ Byte 2: [addr[2:0]:3][length[4:0]:5]
 ```
 
 Length continuation: If length field = 31, continuation bytes follow (0xFF = add 255).
-
-## Test Data Patterns
-
-Validation script tests various compression scenarios:
-
-| Pattern | Expected Compression |
-|---------|---------------------|
-| zeros/ones | Excellent (~0.002) |
-| sequential | None (~1.0) |
-| random | Minimal (~1.001) |
-| pattern_ABCD | Good (~0.005) |
-| text_like | Moderate (~0.49) |
 
 ## Parameters (lz_pkg.sv)
 

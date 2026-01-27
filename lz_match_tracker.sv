@@ -1,35 +1,17 @@
 // ============================================================================
-// lz_match_tracker.sv
+// lz_match_tracker.sv  (FIFO history, NO RLE, with 2 safe pipeline cuts)
 //
-// FIFO-history match tracker with:
-//   • NO variable barrel-shift (timing-friendly)
-//   • Limited overlap/RLE over the most-recent RLE_WIN bytes (works even before
-//     the main history is full), implemented with an independent recent-byte
-//     shift register.
+// Pipeline cuts (intended to be behavior-safe):
+//   1) ST_START_SEARCH: registers first_byte_match_vec (and effective hist_len)
+//      so the huge "start search" cone doesn't sit on the RTM mux into
+//      candidates/search_offset.
 //
-// Key ideas:
-//   1) Long (non-RLE) candidates are tracked in ABSOLUTE compare-position space:
-//        long_abs_mask[j] == 1  <=> candidate start i = j - search_offset is alive
-//      Filtering is just AND with eq_vec (no shifting), then we advance with
-//      a fixed <<1 each byte.
-//      Includes a sentinel bit [HIST_SIZE] so candidates can "walk off" the end
-//      and die on the next byte (correct killer-byte behavior).
+//   2) 1-deep SEARCH compare queue:
+//      - enqueue byte B: latch eq_vec_q[j] = (history[j] == B) (j<hist_count_at_start)
+//        and kill_byte_q=B
+//      - next cycle: consume eq_vec_q to filter candidates and decide survive/die
 //
-//   2) Limited RLE candidates are tracked ONLY for the last K bytes of history,
-//      where K = min(RLE_WIN, hist_len_at_start). These are indexed by k = distance
-//      from newest: k=0 (newest start), k=K-1 (oldest in window).
-//      Period is plen = k+1, and we keep phase = (search_offset mod plen) per k.
-//      Compare uses recent_hist[k - phase] (no big muxes, no variable base).
-//
-//   3) One-deep SEARCH compare queue (same as your timing-closed version):
-//        enqueue byte B -> eq_vec_q (history[j]==B) for j<hist_count_at_start
-//        next cycle consume eq_vec_q to decide survive/die, and to gate in_ready.
-//      This prevents "running past the killer byte".
-//
-// CRITICAL FIX preserved:
-//   If do_hist_write is in-flight while in ST_IDLE, the FIFO will update at the
-//   upcoming edge. first-byte match + hist_len snapshot are computed in the
-//   effective post-write ordering (eff_history_byte / eff_hist_len).
+// NOTE: This disables overlap/RLE entirely.
 // ============================================================================
 
 module lz_match_tracker
@@ -63,10 +45,6 @@ module lz_match_tracker
     localparam int MIN_MATCH    = lz_pkg::MIN_MATCH_LEN;
     localparam int MAX_MATCH    = lz_pkg::MAX_MATCH_LEN;
     localparam int PENDING_SIZE = 64; // assumed >= MAX_MATCH
-
-    localparam int RLE_WIN_RAW = (lz_pkg::RLE_MAX_PERIOD < 1) ? 1 : lz_pkg::RLE_MAX_PERIOD;
-    localparam int RLE_WIN     = (RLE_WIN_RAW > HIST_SIZE) ? HIST_SIZE : RLE_WIN_RAW;
-    localparam int RLE_PHASE_BITS = (RLE_WIN <= 1) ? 1 : $clog2(RLE_WIN);
 
     // ========================================================================
     // FIFO History: history[0]=oldest, history[hist_count-1]=newest
@@ -102,29 +80,6 @@ module lz_match_tracker
     end
 
     // ========================================================================
-    // Recent-byte shift register (independent of history indexing)
-    // recent_hist[0] = newest, recent_hist[1] = 1 byte ago, etc.
-    // Only updated when a history write actually commits (do_hist_write at edge).
-    // ========================================================================
-    logic [CHAR_BITS-1:0] recent_hist [RLE_WIN];
-    logic [$clog2(RLE_WIN+1)-1:0] recent_count;
-
-    integer rr;
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            recent_count <= '0;
-        end else if (do_hist_write) begin
-            // shift older
-            for (rr = RLE_WIN-1; rr > 0; rr = rr - 1)
-                recent_hist[rr] <= recent_hist[rr-1];
-            recent_hist[0] <= hist_write_byte;
-
-            if (recent_count < RLE_WIN[$clog2(RLE_WIN+1)-1:0])
-                recent_count <= recent_count + 1'b1;
-        end
-    end
-
-    // ========================================================================
     // CRITICAL FIX HELPERS: effective history AFTER the pending write that will
     // occur at the end of the CURRENT cycle (when do_hist_write=1).
     // ========================================================================
@@ -150,11 +105,11 @@ module lz_match_tracker
     endfunction
 
     // ========================================================================
-    // States
+    // State machine
     // ========================================================================
     typedef enum logic [2:0] {
         ST_IDLE,
-        ST_START_SEARCH,
+        ST_START_SEARCH,  // pipeline cut: register start candidates/len
         ST_SEARCH,
         ST_EMIT_MATCH,
         ST_EMIT_LIT,
@@ -164,18 +119,21 @@ module lz_match_tracker
     state_t state;
 
     // ========================================================================
-    // Search/match regs
+    // Search / match regs
+    //
+    // IMPORTANT: active_candidates is now an "absolute compare-position mask"
+    //            with an extra sentinel bit [HIST_SIZE].
+    //
+    // For current search_offset S:
+    //   active_candidates[j] == 1  <=>  candidate start i = j - S is alive and
+    //                                   we compare history[j] against the byte.
+    //
+    // The sentinel bit at j==hist_len is allowed (no history byte there), so
+    // candidates can remain "alive" when they have exhausted history, enabling
+    // correct match emission when the next input byte arrives (killer) or EOS.
     // ========================================================================
-    // Long candidates in absolute compare-position space, with sentinel bit
-    logic [HIST_SIZE:0] long_abs_mask;
-
-    // Limited RLE candidates indexed by k = distance from newest (0..rle_count_at_start-1)
-    logic [RLE_WIN-1:0]          rle_active;
-    logic [RLE_PHASE_BITS-1:0]   rle_phase [RLE_WIN];
-    logic [$clog2(RLE_WIN+1)-1:0] rle_count_at_start; // K = min(RLE_WIN, hist_len_at_start)
-    logic [$clog2(HIST_SIZE+1)-1:0] end_idx_at_start; // = hist_len_at_start - 1
-
-    logic [$clog2(MAX_MATCH+1)-1:0] search_offset;   // matched length so far (starts at 1)
+    logic [HIST_SIZE:0]             active_candidates; // widened by 1
+    logic [$clog2(MAX_MATCH+1)-1:0] search_offset;     // matched length so far (starts at 1)
     logic [CAM_ADDR_BITS-1:0]       match_addr;
     logic [MATCH_LEN_BITS-1:0]      match_count;
 
@@ -192,7 +150,7 @@ module lz_match_tracker
     logic eos_pending;
 
     // ========================================================================
-    // Current byte to process (from input or replay)
+    // Process byte (from replay or input)
     // ========================================================================
     logic [CHAR_BITS-1:0] process_byte;
     logic process_valid;
@@ -214,14 +172,15 @@ module lz_match_tracker
     end
 
     // ========================================================================
-    // First-byte match vector (start indices) in effective post-write space
+    // First-byte match vector (IDLE) in effective post-write index space
+    // start-index space: bit i means history[i] matches first byte
     // ========================================================================
     logic [HIST_SIZE-1:0] first_byte_match_vec;
     integer mi;
     always_comb begin
         first_byte_match_vec = '0;
         if (state == ST_IDLE && process_valid) begin
-            int hlen;
+            automatic int hlen;
             hlen = eff_hist_len();
             for (mi = 0; mi < HIST_SIZE; mi = mi + 1) begin
                 if (mi < hlen)
@@ -234,6 +193,7 @@ module lz_match_tracker
 
     // ========================================================================
     // ST_START_SEARCH pipeline regs
+    // start_candidates_q remains start-index space (HIST_SIZE bits)
     // ========================================================================
     logic [HIST_SIZE-1:0]           start_candidates_q;
     logic [$clog2(HIST_SIZE+1)-1:0] start_hist_len_q;
@@ -261,159 +221,70 @@ module lz_match_tracker
         end
     end
 
-    // ========================================================================
-    // Stage-B combinational consume of queued compare
-    // ========================================================================
-    logic [HIST_SIZE:0] eq_ext;
-    logic [HIST_SIZE:0] long_survive;
-    logic               long_survive_any;
+    // Stage-B combinational consume (only meaningful if pipe_valid_q=1)
+    logic [HIST_SIZE:0] survive_abs_b;        // widened (MSB always 0 due to eq extension)
+    logic               has_surviving_b;
+    logic               has_any_active_b;
 
-    logic [RLE_WIN-1:0] recent_eq;
-    logic [RLE_WIN-1:0] rle_survive;
-    logic               rle_survive_any;
+    logic [CAM_ADDR_BITS-1:0] lowest_active_b;    // lowest start index among active BEFORE compare
+    logic [CAM_ADDR_BITS-1:0] lowest_survivor_b;  // lowest start index among survivors AFTER compare
 
-    logic has_surviving_b;
-    logic has_any_active_b;
-
-    logic [CAM_ADDR_BITS-1:0] lowest_active_b;
-    logic [CAM_ADDR_BITS-1:0] lowest_survivor_b;
-
+    // Helper: compute lowest start index from an absolute-position mask
+    // (mask bits represent j positions; start i = j - search_offset)
     integer fj;
     always_comb begin
-        // defaults
-        eq_ext           = {1'b0, eq_vec_q};
-        long_survive     = '0;
-        long_survive_any = 1'b0;
-
-        recent_eq        = '0;
-        rle_survive      = '0;
-        rle_survive_any  = 1'b0;
-
+        // default
+        survive_abs_b    = '0;
         has_surviving_b  = 1'b0;
         has_any_active_b = 1'b0;
+        lowest_active_b  = '0;
+        lowest_survivor_b= '0;
 
-        lowest_active_b   = '0;
-        lowest_survivor_b = '0;
-
-        // Precompute recent_eq against kill_byte_q
-        for (int d = 0; d < RLE_WIN; d++) begin
-            if (pipe_valid_q && (d < int'(rle_count_at_start)))
-                recent_eq[d] = (recent_hist[d] == kill_byte_q);
-            else
-                recent_eq[d] = 1'b0;
+        // Pre-compute "any active" from the abs mask (includes sentinel bit)
+        if (state == ST_SEARCH) begin
+            has_any_active_b = (|active_candidates);
         end
 
-        // Any active pre-compare
-        has_any_active_b = (|long_abs_mask) | (|rle_active);
-
-        // Lowest active (pre-compare) across long + rle
-        begin
-            logic have_long, have_rle;
-            int unsigned long_j, long_i;
-            int rle_k_max;
-            int unsigned rle_i;
-
-            have_long = 1'b0;
-            have_rle  = 1'b0;
-
-            // lowest j set in long_abs_mask (scan high->low so last hit is lowest index)
-            long_j = 0;
+        // Lowest active start index from active_candidates (includes sentinel)
+        if (state == ST_SEARCH) begin
+            int unsigned lowest_j;
+            lowest_j = 0;
             for (fj = HIST_SIZE; fj >= 0; fj = fj - 1) begin
-                if (long_abs_mask[fj]) begin
-                    long_j = fj;
-                    have_long = 1'b1;
-                end
+                if (active_candidates[fj]) lowest_j = fj;
             end
-            if (have_long) long_i = long_j - int'(search_offset);
-            else           long_i = 0;
-
-            // largest k active => lowest i = end - k
-            rle_k_max = -1;
-            for (int k = 0; k < RLE_WIN; k++) begin
-                if (k < int'(rle_count_at_start) && rle_active[k]) begin
-                    rle_k_max = k;
-                    have_rle = 1'b1;
-                end
+            // Convert to start index: i = j - search_offset
+            begin
+                int unsigned s;
+                int unsigned i_val;
+                s = int'(search_offset);
+                i_val = lowest_j - s;
+                lowest_active_b = i_val[CAM_ADDR_BITS-1:0];
             end
-            if (have_rle) rle_i = int'(end_idx_at_start) - rle_k_max;
-            else          rle_i = 0;
-
-            if (have_long && have_rle)
-                lowest_active_b = (long_i <= rle_i) ? long_i[CAM_ADDR_BITS-1:0] : rle_i[CAM_ADDR_BITS-1:0];
-            else if (have_long)
-                lowest_active_b = long_i[CAM_ADDR_BITS-1:0];
-            else if (have_rle)
-                lowest_active_b = rle_i[CAM_ADDR_BITS-1:0];
-            else
-                lowest_active_b = '0;
         end
 
         if (state == ST_SEARCH && pipe_valid_q) begin
-            // ---- long candidates (no-RLE): survive = abs_mask & eq_ext (MSB eq is 0)
-            long_survive     = long_abs_mask & eq_ext;
-            long_survive_any = |long_survive;
+            // Zero-extend eq_vec_q to include sentinel MSB=0
+            logic [HIST_SIZE:0] eq_ext;
+            eq_ext = {1'b0, eq_vec_q};
 
-            // ---- rle candidates (wrap) within recent window
-            for (int k = 0; k < RLE_WIN; k++) begin
-                if (k < int'(rle_count_at_start) && rle_active[k]) begin
-                    int plen;
-                    int phase;
-                    int d;
+            // Filter: compare directly at absolute positions (no barrel shift)
+            survive_abs_b   = active_candidates & eq_ext;
+            has_surviving_b = |survive_abs_b;
 
-                    plen  = k + 1;                 // period = k+1
-                    phase = int'(rle_phase[k]);    // 0..plen-1
-                    d     = k - phase;             // distance-from-newest index
-
-                    if (d >= 0 && d < int'(rle_count_at_start))
-                        rle_survive[k] = recent_eq[d];
-                    else
-                        rle_survive[k] = 1'b0;
-                end else begin
-                    rle_survive[k] = 1'b0;
-                end
-            end
-            rle_survive_any = |rle_survive;
-
-            has_surviving_b = long_survive_any | rle_survive_any;
-
-            // Lowest survivor (post-compare) across long_survive + rle_survive
+            // Lowest survivor start index from survive_abs_b
             begin
-                logic have_long_s, have_rle_s;
-                int unsigned long_j_s, long_i_s;
-                int rle_k_s;
-                int unsigned rle_i_s;
-
-                have_long_s = 1'b0;
-                have_rle_s  = 1'b0;
-
-                long_j_s = 0;
+                int unsigned lowest_j_s;
+                lowest_j_s = 0;
                 for (fj = HIST_SIZE; fj >= 0; fj = fj - 1) begin
-                    if (long_survive[fj]) begin
-                        long_j_s = fj;
-                        have_long_s = 1'b1;
-                    end
+                    if (survive_abs_b[fj]) lowest_j_s = fj;
                 end
-                if (have_long_s) long_i_s = long_j_s - int'(search_offset);
-                else             long_i_s = 0;
-
-                rle_k_s = -1;
-                for (int k = 0; k < RLE_WIN; k++) begin
-                    if (k < int'(rle_count_at_start) && rle_survive[k]) begin
-                        rle_k_s = k;
-                        have_rle_s = 1'b1;
-                    end
+                begin
+                    int unsigned s;
+                    int unsigned i_val;
+                    s = int'(search_offset);
+                    i_val = lowest_j_s - s;
+                    lowest_survivor_b = i_val[CAM_ADDR_BITS-1:0];
                 end
-                if (have_rle_s) rle_i_s = int'(end_idx_at_start) - rle_k_s;
-                else            rle_i_s = 0;
-
-                if (have_long_s && have_rle_s)
-                    lowest_survivor_b = (long_i_s <= rle_i_s) ? long_i_s[CAM_ADDR_BITS-1:0] : rle_i_s[CAM_ADDR_BITS-1:0];
-                else if (have_long_s)
-                    lowest_survivor_b = long_i_s[CAM_ADDR_BITS-1:0];
-                else if (have_rle_s)
-                    lowest_survivor_b = rle_i_s[CAM_ADDR_BITS-1:0];
-                else
-                    lowest_survivor_b = '0;
             end
         end
     end
@@ -426,7 +297,7 @@ module lz_match_tracker
         end else if (!pipe_valid_q) begin
             search_enq_ok = 1'b1;
         end else begin
-            search_enq_ok = has_surviving_b;
+            search_enq_ok = has_surviving_b; // if queued byte dies, stop consuming new bytes
         end
     end
 
@@ -438,7 +309,7 @@ module lz_match_tracker
         if (replay_idx >= replay_count) begin
             case (state)
                 ST_IDLE:         in_ready = 1'b1;
-                ST_START_SEARCH: in_ready = 1'b0;
+                ST_START_SEARCH: in_ready = 1'b0;        // 1-cycle bubble
                 ST_SEARCH:       in_ready = search_enq_ok;
                 default:         in_ready = 1'b0;
             endcase
@@ -480,13 +351,7 @@ module lz_match_tracker
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state               <= ST_IDLE;
-
-            long_abs_mask       <= '0;
-            rle_active          <= '0;
-            for (int k = 0; k < RLE_WIN; k++) rle_phase[k] <= '0;
-            rle_count_at_start  <= '0;
-            end_idx_at_start    <= '0;
-
+            active_candidates   <= '0;
             search_offset       <= '0;
             match_addr          <= '0;
             match_count         <= '0;
@@ -511,9 +376,10 @@ module lz_match_tracker
             kill_byte_q         <= '0;
             pipe_valid_q        <= 1'b0;
         end else begin
+            // default each cycle
             do_hist_write <= 1'b0;
 
-            // default: no queued compare unless we explicitly enqueue
+            // default: no queued compare unless we explicitly enqueue below
             if (state != ST_SEARCH)
                 pipe_valid_q <= 1'b0;
             else
@@ -533,6 +399,7 @@ module lz_match_tracker
                             replay_idx <= replay_idx + 1'b1;
 
                         if (|first_byte_match_vec) begin
+                            // Register start-search info
                             start_candidates_q <= first_byte_match_vec;
 
                             begin
@@ -551,57 +418,13 @@ module lz_match_tracker
 
                 // ============================================================
                 ST_START_SEARCH: begin
-                    // Snapshot history length for SEARCH
+                    // search_offset=1 means we will compare the SECOND byte at j=i+1.
+                    // Build abs-position mask by shifting start-index mask left by 1.
+                    active_candidates <= ({1'b0, start_candidates_q} << 1);
                     hist_count_at_start <= start_hist_len_q;
-                    search_offset       <= 1;
-                    pipe_valid_q        <= 1'b0;
+                    search_offset     <= 1;
 
-                    // Compute rle_count_at_start = min(RLE_WIN, hist_len)
-                    begin
-                        int hlen;
-                        int kcount;
-                        hlen = int'(start_hist_len_q);
-                        kcount = (hlen < RLE_WIN) ? hlen : RLE_WIN;
-                        rle_count_at_start <= $unsigned(kcount);
-                        end_idx_at_start   <= (hlen > 0) ? $unsigned(hlen - 1) : '0;
-
-                        // Init limited RLE candidates by distance-from-newest k:
-                        // start index i = end - k
-                        for (int k = 0; k < RLE_WIN; k++) begin
-                            if (k < kcount) begin
-                                int i;
-                                i = (hlen - 1) - k;
-                                rle_active[k] <= start_candidates_q[i];
-
-                                // phase = 1 mod (k+1) since search_offset starts at 1
-                                if ((k + 1) <= 1) rle_phase[k] <= '0;
-                                else              rle_phase[k] <= logic'(1);
-                            end else begin
-                                rle_active[k] <= 1'b0;
-                                rle_phase[k]  <= '0;
-                            end
-                        end
-
-                        // Init long abs mask for offset=1: j = i+1
-                        // Exclude the RLE-window starts from long mask (only up to 32 clears)
-                        begin
-                            logic [HIST_SIZE:0] abs_init;
-                            abs_init = ({1'b0, start_candidates_q} << 1);
-
-                            // Quartus requires constant loop bounds: loop over RLE_WIN and guard with kcount
-                            for (int k = 0; k < RLE_WIN; k++) begin
-                                if (k < kcount) begin
-                                    int j;
-                                    j = hlen - k; // j = (i+1) = (hlen-1-k)+1
-                                    if (j >= 0 && j <= HIST_SIZE)
-                                        abs_init[j] = 1'b0;
-                                end
-                            end
-
-                            long_abs_mask <= abs_init;
-                        end
-                    end
-
+                    pipe_valid_q      <= 1'b0;
                     state <= ST_SEARCH;
                 end
 
@@ -610,40 +433,15 @@ module lz_match_tracker
                     // 1) Consume queued compare (if any)
                     if (pipe_valid_q) begin
                         if (has_surviving_b) begin
-                            // Advance long candidates by 1 absolute position
-                            long_abs_mask <= (long_survive << 1);
-
-                            // Advance RLE candidates: keep survivors + update phase
-                            for (int k = 0; k < RLE_WIN; k++) begin
-                                if (k < int'(rle_count_at_start)) begin
-                                    if (rle_survive[k]) begin
-                                        int plen;
-                                        plen = k + 1;
-                                        rle_active[k] <= 1'b1;
-
-                                        if (plen <= 1) begin
-                                            rle_phase[k] <= '0;
-                                        end else if (int'(rle_phase[k]) + 1 >= plen) begin
-                                            rle_phase[k] <= '0;
-                                        end else begin
-                                            rle_phase[k] <= rle_phase[k] + 1'b1;
-                                        end
-                                    end else begin
-                                        rle_active[k] <= 1'b0;
-                                        // phase don't-care when inactive
-                                    end
-                                end else begin
-                                    rle_active[k] <= 1'b0;
-                                end
-                            end
-
-                            search_offset <= search_offset + 1'b1;
+                            // Survivors advance by +1 absolute position for next byte
+                            active_candidates <= (survive_abs_b << 1);
+                            search_offset     <= search_offset + 1'b1;
 
                             // If EOS and no new byte to consume, finalize match here
                             if (eos_pending && !process_valid) begin
                                 if ((search_offset + 1) >= MIN_MATCH) begin
                                     match_addr     <= lowest_survivor_b;
-                                    match_count    <= search_offset + 1;
+                                    match_count    <= search_offset + 1; // include this last matched byte
                                     replay_count   <= 0;
                                     replay_idx     <= 0;
                                     hist_flush_idx <= '0;
@@ -656,7 +454,7 @@ module lz_match_tracker
                                 end
                             end
                         end else begin
-                            // queued byte killed all candidates
+                            // queued byte (kill_byte_q) killed all candidates
                             if (search_offset >= MIN_MATCH && has_any_active_b) begin
                                 match_addr    <= lowest_active_b;
                                 match_count   <= search_offset;
@@ -726,7 +524,7 @@ module lz_match_tracker
 
                     // 3) EOS with nothing queued and nothing to consume
                     if (eos_pending && !process_valid && !pipe_valid_q && (state == ST_SEARCH)) begin
-                        if (search_offset >= MIN_MATCH && ((|long_abs_mask) || (|rle_active))) begin
+                        if (search_offset >= MIN_MATCH && (|active_candidates)) begin
                             match_addr     <= lowest_active_b;
                             match_count    <= search_offset;
                             replay_count   <= 0;
@@ -758,8 +556,7 @@ module lz_match_tracker
                         hist_flush_idx  <= hist_flush_idx + 1'b1;
                     end else begin
                         pending_count     <= 0;
-                        long_abs_mask     <= '0;
-                        rle_active        <= '0;
+                        active_candidates <= '0;
                         search_offset     <= 0;
                         state             <= ST_IDLE;
                     end
@@ -772,13 +569,11 @@ module lz_match_tracker
                         hist_write_byte <= pending_buf[emit_idx];
 
                         if (emit_idx + 1 >= pending_count) begin
-                            pending_count <= 0;
-                            long_abs_mask <= '0;
-                            rle_active    <= '0;
-                            search_offset <= 0;
-                            if (eos_pending && replay_count == 0) begin
+                            pending_count     <= 0;
+                            active_candidates <= '0;
+                            search_offset     <= 0;
+                            if (eos_pending && replay_count == 0)
                                 eos_pending <= 1'b0;
-                            end
                             state <= ST_IDLE;
                         end else begin
                             emit_idx <= emit_idx + 1'b1;
