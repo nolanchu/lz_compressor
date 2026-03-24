@@ -17,7 +17,7 @@
 module lz_decomp_adapter
     import lz_pkg::*;
 #(
-    parameter int DECOMP_CHARS_IN = 8   // Must match decompressorCharsIn
+    parameter int DECOMP_CHARS_IN = 4   // Must match decompressorCharsIn
 )(
     input  logic                 clk,
     input  logic                 rst_n,

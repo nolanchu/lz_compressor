@@ -13,7 +13,7 @@
 module lz_decomp_output_collector
     import lz_pkg::*;
 #(
-    parameter int DECOMP_CHARS_OUT = 8,   // Must match decompressorCharsOut
+    parameter int DECOMP_CHARS_OUT = 4,   // Must match decompressorCharsOut
     parameter int MAX_OUTPUT_BYTES = 4096000
 )(
     input  logic                 clk,

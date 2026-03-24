@@ -42,16 +42,28 @@ class LZDecompressor(params: Parameters) extends Module {
     histCount := Mux(sum > params.camSize.U, params.camSize.U, sum)
   }
 
-  // IMPORTANT FIX #1:
-  // Only write bytes actually accepted this cycle.
+  // PIPELINED CAM WRITE: Register write address, data, and enable
+  // to break critical timing path (camIndex → addr calc → data calc → CAM write)
+  val camWriteAddr = Reg(Vec(params.decompressorCharsOut, UInt(params.camBufSize.idxBits.W)))
+  val camWriteData = Reg(Vec(params.decompressorCharsOut, UInt(params.characterBits.W)))
+  val camWriteEn = Reg(Vec(params.decompressorCharsOut, Bool()))
+
+  // Cycle N: Compute and register write address/data/enable
   for (index <- 0 until params.decompressorCharsOut) {
-    when(index.U < newHistoryCount) {
-      camBuffer(
-        if (params.camBufSize.isPow2)
-          (camIndex + index.U)(params.camBufSize.idxBits - 1, 0)
-        else
-          (camIndex +& index.U) % params.camBufSize.U
-      ) := io.out.bits(index)
+    camWriteEn(index) := index.U < newHistoryCount
+    camWriteAddr(index) := (
+      if (params.camBufSize.isPow2)
+        (camIndex + index.U)(params.camBufSize.idxBits - 1, 0)
+      else
+        (camIndex +& index.U) % params.camBufSize.U
+    )
+    camWriteData(index) := io.out.bits(index)
+  }
+
+  // Cycle N+1: Perform the actual write
+  for (index <- 0 until params.decompressorCharsOut) {
+    when(camWriteEn(index)) {
+      camBuffer(camWriteAddr(index)) := camWriteData(index)
     }
   }
 

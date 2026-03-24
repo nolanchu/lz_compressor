@@ -11,6 +11,29 @@
 //        and kill_byte_q=B
 //      - next cycle: consume eq_vec_q to filter candidates and decide survive/die
 //
+// CRITICAL FIX preserved:
+//   If history is FULL and a pending history write is in-flight (do_hist_write=1),
+//   the FIFO shifts at the upcoming edge. first_byte_match_vec and hist_len snapshot
+//   must be computed in the *effective post-write* ordering.
+//
+// CHANGE REQUESTED (removes barrel shift):
+//   Replace start-index candidate mask + variable barrel shift with an "absolute"
+//   compare-position mask that shifts by EXACTLY 1 each surviving byte.
+//
+//   - active_candidates[j] now means: there exists a candidate start i such that
+//       j = i + search_offset
+//     i.e., j is the history index being compared *this cycle* for that candidate.
+//
+//   - Filtering becomes: survive_abs = active_candidates & eq_vec_q (no barrel shift)
+//   - Advancing becomes: active_candidates <= (survive_abs << 1)
+//     (fixed 1-bit shift per byte; no variable shift network)
+//
+//   Sentinel bit:
+//     active_candidates is widened to [HIST_SIZE:0] so candidates can "walk off"
+//     the end of history into bit index == hist_len. This preserves the original
+//     behavior where a match can end because there is no further history byte,
+//     and the *next input byte* becomes the killer (or EOS finalizes).
+//
 // NOTE: This disables overlap/RLE entirely.
 // ============================================================================
 

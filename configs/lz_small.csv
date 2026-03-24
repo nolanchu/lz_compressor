@@ -1,8 +1,8 @@
 characterBits,8
 compressorCharsIn,11
 compressorCharsOut,8
-decompressorCharsIn,8
-decompressorCharsOut,8
+decompressorCharsIn,4
+decompressorCharsOut,4
 camSize,128
 escapeCharacter,103
 minCharsToEncode,4

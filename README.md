@@ -1,121 +1,61 @@
-# LZ Compressor - SystemVerilog Implementation
+# LZ SystemVerilog Project
 
-Hardware LZ compressor with timing-optimized match tracker and Chisel-based decompressor.
+This directory is the active compressor/decompressor work area.
 
-## Quick Start
+Current working assumptions:
+- `lz_pkg.sv` and `chisel_decompressor/configFiles/lz.csv` are on the `small` config (`CAM_SIZE=128`).
+- The generated decompressor in [`LZDecompressor.v`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/LZDecompressor.v) is the active `4-byte in / 4-byte out` version.
+- The timing focus is the full compressor -> adapter -> decompressor path at 300 MHz.
 
-### Compile and Test
+## Active Flow
+
+### 1. Regenerate after config changes
 ```bash
-# Compile with VCS
-vcs -full64 -sverilog -timescale=1ns/1ps -f filelist.f lz_file_tb.sv -top lz_file_tb -o simv
-
-# Run validation (generated patterns)
-python3 validate.py --num-pages 10
-
-# Run with real benchmark data
-python3 validate.py --data-file dacapo_avrora_rand1k --num-pages 100
-
-# Quick test
-python3 validate.py --quick
+./switch_config.sh small --regen-decomp
 ```
 
-### Configuration Modes
-
-Three configurations optimize for compile time vs compression quality:
-
-| Config | CAM_SIZE |
-|--------|----------|
-| **small** | 128 | 
-| **medium** | 256 |
-| **large** | 1016 |
-
-Switch configs:
+### 2. Compressor-only correctness
 ```bash
-./switch_config.sh small  
-./switch_config.sh medium 
-./switch_config.sh large  
+./compile_and_validate.sh
+python3 validate.py --sv-dir . --work-dir /tmp/lz_full --page-size 4096 --num-pages 16
+python3 validate.py --sv-dir . --work-dir /tmp/lz_file --page-size 4096 --num-pages 16 --data-file dacapo_avrora_rand1k
 ```
 
-### End-to-End Testing with Decompressor
-
-The project includes a Chisel-based decompressor that works with the SystemVerilog compressor:
-
+### 3. End-to-end correctness with the Chisel decompressor
 ```bash
-# Run end-to-end compressor→decompressor test
-./run_chisel_e2e_test.sh
+vcs -full64 -sverilog -timescale=1ns/1ps \
+    -f filelist_chisel_e2e.f \
+    -top lz_e2e_chisel_tb \
+    -o simv_chisel_e2e \
+    +lint=all
 
-# Regenerate decompressor Verilog (after config changes)
-cd chisel_decompressor
-./generate_verilog.sh ../configs/lz_medium.csv
-
-# Or use switch_config with auto-regeneration
-./switch_config.sh medium --regen-decomp
+./simv_chisel_e2e +pattern=1 +size=4096
+./simv_chisel_e2e +pattern=4 +size=4096
+./simv_chisel_e2e +pattern=5 +size=4096
+./simv_chisel_e2e +input=dacapo_avrora_rand1k +size=4096
 ```
 
-**Note**: After changing configs (small/medium/large), regenerate the decompressor to ensure parameter alignment between compressor and decompressor.
-
-### Timing Analysis
-
-Quartus timing analysis supports both compressor-only and end-to-end modes:
-
+### 4. Timing
 ```bash
 cd quartus_timing
-
-# Compressor only (faster, ~30-40 min for medium config)
-./run_timing.sh full --top=compressor
-
-# End-to-end pipeline (compressor + adapter + decompressor)
 ./run_timing.sh full --top=e2e
-
-# Quick syntax check
-./run_timing.sh synth --top=compressor
-./run_timing.sh synth --top=e2e
-
-# View timing report
 ./run_timing.sh report
+quartus_sta lz_timing --report_script=critical_paths.tcl
 ```
 
-**Top-level options:**
-- `--top=compressor` - Analyzes `lz_compressor` module only
-- `--top=e2e` - Analyzes complete `lz_e2e_top` pipeline (compressor → adapter → decompressor) [default]
+## Files That Matter
 
-## Architecture
+- [`lz_compressor.sv`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/lz_compressor.sv): active compressor top
+- [`lz_match_tracker.sv`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/lz_match_tracker.sv): active match tracker
+- [`LZDecompressor.v`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/LZDecompressor.v): generated `4x4` decompressor
+- [`lz_decomp_adapter.sv`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/lz_decomp_adapter.sv): compressor-byte-stream to decompressor bundle adapter
+- [`lz_decompressor_wrapper.sv`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/lz_decompressor_wrapper.sv): wrapper around the generated Verilog
+- [`lz_e2e_chisel_tb.sv`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/lz_e2e_chisel_tb.sv): active end-to-end testbench
+- [`validate.py`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/validate.py): compressor output checked against the Python decoder
+- [`quartus_timing/lz_e2e_top.sv`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/quartus_timing/lz_e2e_top.sv): active Quartus timing top
+- [`VERIFICATION_CHECKLIST.md`](/Users/nolanchu/Documents/cmmu_cxl/lz_systemverilog_project/VERIFICATION_CHECKLIST.md): remote command batches for VCS and Quartus
 
-```
-Input → Match Tracker → Encoder → FIFO → Output
-            ↓
-        History Buffer
-```
+## Notes
 
-## Core Files
-
-| File | Description |
-|------|-------------|
-| `lz_pkg.sv` | Parameters (edit configs/ instead for presets) |
-| `lz_match_tracker.sv` | CAM-like match finding with RLE support |
-| `lz_encoder.sv` | Match/literal encoding with escape handling |
-| `lz_compressor.sv` | Top-level compressor integration |
-| `LZDecompressor.v` | Chisel-generated decompressor |
-| `lz_e2e_top.sv` | E2E top-level (in quartus_timing/) |
-
-## Encoding Format
-
-**3-byte header** (for CAM_SIZE=1016):
-```
-Byte 0: ESCAPE_CHAR (0x67)
-Byte 1: [confirm:1][addr[9:3]:7]
-Byte 2: [addr[2:0]:3][length[4:0]:5]
-```
-
-Length continuation: If length field = 31, continuation bytes follow (0xFF = add 255).
-
-## Parameters (lz_pkg.sv)
-
-Main configurable parameters:
-- `CAM_SIZE`: History window size (128/256/1016)
-- `MIN_MATCH_LEN`: Minimum match length (4)
-- `MAX_MATCH_LEN`: Maximum match length (4095)
-- `RLE_MAX_PERIOD`: Max period for RLE detection (32)
-- `ESCAPE_CHAR`: Escape character (0x67 = 'g')
-
-**Note**: When modifying parameters, update both `lz_pkg.sv` and the corresponding Chisel config CSV file, then regenerate the decompressor.
+- The decompressor is no longer the older `8-byte` interface. Any doc or integration that still assumes `io_in_bits_4..7` or `io_out_bits_4..7` is stale.
+- The broader CMMU integration currently lives under [`hardware_test_design/common/CMMU`](/Users/nolanchu/Documents/cmmu_cxl/hardware_test_design/common/CMMU).

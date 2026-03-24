@@ -20,8 +20,8 @@ module lz_e2e_chisel_tb;
     // ========================================================================
     parameter int MAX_INPUT_BYTES  = 4096000;
     parameter int MAX_OUTPUT_BYTES = 4096000;
-    parameter int DECOMP_CHARS_IN  = 8;
-    parameter int DECOMP_CHARS_OUT = 8;
+    parameter int DECOMP_CHARS_IN  = 4;
+    parameter int DECOMP_CHARS_OUT = 4;
 
     localparam int IN_CNT_W  = $clog2(DECOMP_CHARS_IN+1);
     localparam int OUT_CNT_W = $clog2(DECOMP_CHARS_OUT+1);

@@ -117,6 +117,18 @@ case "$MODE" in
         echo "Top-Level: $TOP_ENTITY"
         ;;
 
+    estimate)
+        echo "=== Quick Fmax Estimate (Synthesis Only) ==="
+        echo "This is FAST but less accurate than full timing analysis"
+        quartus_syn $PROJECT
+        echo ""
+        if [ -f "output_files/${PROJECT}.syn.rpt" ]; then
+            echo "=== Estimated Fmax from Synthesis ==="
+            grep -A 20 "Fmax Summary" "output_files/${PROJECT}.syn.rpt" | head -25 || \
+            echo "Run './run_timing.sh full' for accurate timing analysis"
+        fi
+        ;;
+
     report)
         echo "=== Timing Summary for $TOP_ENTITY ==="
         if [ -f "output_files/${PROJECT}.sta.summary" ]; then
@@ -124,6 +136,11 @@ case "$MODE" in
         else
             echo "No timing report found. Run './run_timing.sh full --top=$TOP_MODE' first."
         fi
+        echo ""
+        echo "=== Detailed Timing Reports Available ==="
+        echo "Critical paths: quartus_sta $PROJECT --report_script=critical_paths.tcl"
+        echo "Slack histogram: quartus_sta $PROJECT --report_script=slack_histogram.tcl"
+        echo "Or view: output_files/${PROJECT}.sta.rpt"
         ;;
 
     clean)
@@ -133,23 +150,24 @@ case "$MODE" in
         ;;
 
     *)
-        echo "Usage: $0 [synth|fit|full|sta|report|clean] [--top=compressor|e2e]"
+        echo "Usage: $0 [synth|estimate|fit|full|sta|report|clean] [--top=compressor|e2e]"
         echo ""
         echo "Modes:"
-        echo "  synth  - Synthesis only (quick, ~5-10 min)"
-        echo "  fit    - Synthesis + Fitter (~20-30 min)"
-        echo "  full   - Full compile with timing analysis"
-        echo "  sta    - Timing analysis only (after fit)"
-        echo "  report - Show timing summary"
-        echo "  clean  - Remove generated files"
+        echo "  synth    - Synthesis only (elaboration check, ~5-10 min)"
+        echo "  estimate - Quick Fmax estimate from synthesis (~5-10 min)"
+        echo "  fit      - Synthesis + Fitter (~20-30 min)"
+        echo "  full     - Full compile with accurate timing analysis"
+        echo "  sta      - Timing analysis only (after fit)"
+        echo "  report   - Show timing summary"
+        echo "  clean    - Remove generated files"
         echo ""
         echo "Top-Level Options:"
         echo "  --top=compressor - Analyze compressor only (lz_compressor)"
         echo "  --top=e2e        - Analyze end-to-end pipeline (lz_e2e_top) [default]"
         echo ""
         echo "Examples:"
-        echo "  $0 full --top=compressor  # Full timing for compressor only"
-        echo "  $0 full --top=e2e         # Full timing for E2E pipeline"
-        echo "  $0 synth --top=compressor # Quick syntax check for compressor"
+        echo "  $0 estimate --top=compressor  # Quick Fmax estimate for compressor"
+        echo "  $0 full --top=compressor      # Accurate timing for compressor"
+        echo "  $0 full --top=e2e             # Full E2E pipeline timing"
         ;;
 esac

@@ -17,9 +17,9 @@ module lz_e2e_top
     input  logic       in_last,
 
     // Decompressor output (to host)
-    output logic [3:0] out_valid,  // Count of valid bytes (0-8)
-    input  logic [3:0] out_ready,
-    output logic [7:0] out_data [8],
+    output logic [2:0] out_valid,  // Count of valid bytes (0-4)
+    input  logic [2:0] out_ready,
+    output logic [7:0] out_data [4],
     output logic       out_finished
 );
 
@@ -30,15 +30,15 @@ module lz_e2e_top
     logic       comp_out_last;
 
     // Internal signals: adapter -> decompressor
-    logic [3:0] adapt_out_valid;
-    logic [3:0] adapt_out_ready;
-    logic [7:0] adapt_out_bits [8];
+    logic [2:0] adapt_out_valid;
+    logic [2:0] adapt_out_ready;
+    logic [7:0] adapt_out_bits [4];
     logic       adapt_out_finished;
 
     // Internal signals: decompressor output
-    logic [3:0] decomp_out_valid;
-    logic [3:0] decomp_out_ready;
-    logic [7:0] decomp_out_bits [8];
+    logic [2:0] decomp_out_valid;
+    logic [2:0] decomp_out_ready;
+    logic [7:0] decomp_out_bits [4];
     logic       decomp_out_finished;
 
     // Compressor
@@ -57,7 +57,7 @@ module lz_e2e_top
 
     // Adapter (byte stream -> multi-byte for decompressor)
     lz_decomp_adapter #(
-        .DECOMP_CHARS_IN(8)
+        .DECOMP_CHARS_IN(4)
     ) u_adapter (
         .clk               (clk),
         .rst_n             (rst_n),
@@ -73,8 +73,8 @@ module lz_e2e_top
 
     // Decompressor wrapper
     lz_decompressor_wrapper #(
-        .CHARS_IN  (8),
-        .CHARS_OUT (8)
+        .CHARS_IN  (4),
+        .CHARS_OUT (4)
     ) u_decompressor (
         .clk          (clk),
         .rst_n        (rst_n),
