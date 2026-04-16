@@ -67,7 +67,10 @@ module lz_match_tracker
 
     localparam int MIN_MATCH    = lz_pkg::MIN_MATCH_LEN;
     localparam int MAX_MATCH    = lz_pkg::MAX_MATCH_LEN;
-    localparam int PENDING_SIZE = 64; // assumed >= MAX_MATCH
+    // Overlap/RLE is disabled, so a committed match can never exceed the
+    // searchable history depth. Keep enough bytes to mirror the full match
+    // back into history without unnecessarily inflating the pending buffer.
+    localparam int PENDING_SIZE = HIST_SIZE;
 
     // ========================================================================
     // FIFO History: history[0]=oldest, history[hist_count-1]=newest
